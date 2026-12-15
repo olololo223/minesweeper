@@ -32,15 +32,25 @@ public class UserDao {
             ps.setString(1, username);
             ps.setString(2, passwordHash);
             ps.executeUpdate();
+
             try (ResultSet keys = ps.getGeneratedKeys()) {
                 if (keys.next()) {
-                    User u = new User(keys.getLong(1), username, "USER");
-                    u.passwordHash = passwordHash;
-                    return u;
+                    long id = keys.getLong(1);
+                    if (id > 0) {
+                        User u = new User(id, username, "USER");
+                        u.passwordHash = passwordHash;
+                        return u;
+                    }
                 }
             }
         }
-        throw new SQLException("Не удалось создать пользователя");
+
+        // Fallback: если getGeneratedKeys ничего не дал — читаем по имени
+        User u = findByUsername(username);
+        if (u == null) {
+            throw new SQLException("Не удалось создать пользователя: " + username);
+        }
+        return u;
     }
 
     public void setPasswordHash(long userId, String passwordHash) throws SQLException {

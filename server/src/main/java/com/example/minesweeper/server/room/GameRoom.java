@@ -65,6 +65,12 @@ public class GameRoom {
     /** Клетки. */
     public final Cell[][] board;
 
+    /** Клетки, изменённые после последнего тика. */
+    private final boolean[][] dirty;
+
+    /** Номер последнего разосланного тика. */
+    private long tick = 0;
+
     /**
      * Игроки: userId → Player. Синхронизированная обёртка над LinkedHashMap:
      * порядок входа сохраняется, а одиночные get/put/remove безопасны
@@ -123,6 +129,7 @@ public class GameRoom {
         this.random = random;
 
         this.board = new Cell[rows][cols];
+        this.dirty = new boolean[rows][cols];
         for (int r = 0; r < rows; r++)
             for (int c = 0; c < cols; c++)
                 board[r][c] = new Cell();
@@ -133,11 +140,51 @@ public class GameRoom {
     // ===== Игроки =====
 
     public void addPlayer(long userId, String username, Channel channel, boolean isOwner) {
+        Player existing = players.get(userId);
+        if (existing != null) {
+            existing.channel = channel;
+            existing.connected = true;
+            existing.disconnectedAt = 0;
+            return;
+        }
         players.put(userId, new Player(userId, username, channel, isOwner));
     }
 
-    public void removePlayer(long userId) {
-        players.remove(userId);
+    public Player removePlayer(long userId) {
+        return players.remove(userId);
+    }
+
+    /** Пометить клетки как изменённые; их заберёт следующий игровой тик. */
+    public void markDirty(List<int[]> changed) {
+        for (int[] rc : changed) {
+            if (rc[0] >= 0 && rc[0] < rows && rc[1] >= 0 && rc[1] < cols) {
+                dirty[rc[0]][rc[1]] = true;
+            }
+        }
+    }
+
+    /** Забрать накопленные изменения и очистить dirty-флаги. */
+    public List<int[]> collectDirty() {
+        List<int[]> changed = new ArrayList<>();
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                if (dirty[r][c]) {
+                    dirty[r][c] = false;
+                    changed.add(new int[]{r, c});
+                }
+            }
+        }
+        return changed;
+    }
+
+    /** Номер следующего тика. */
+    public long nextTick() {
+        return ++tick;
+    }
+
+    /** Текущий номер тика. */
+    public long currentTick() {
+        return tick;
     }
 
     public boolean isEmpty() {
@@ -304,10 +351,16 @@ public class GameRoom {
     public static class Player {
         public final long userId;
         public final String username;
-        public final Channel channel;
+        /** Меняется при переподключении, поэтому не final. */
+        public volatile Channel channel;
         public final boolean owner;
         public boolean alive = true;
         public int flagsPlaced = 0;
+
+        /** Есть ли активное соединение. */
+        public volatile boolean connected = true;
+        /** Время отключения (System.currentTimeMillis), 0 если онлайн. */
+        public volatile long disconnectedAt = 0;
 
         // ===== Для статистики мультиплеера =====
         public int revealedCells = 0;   // сколько клеток открыл лично он

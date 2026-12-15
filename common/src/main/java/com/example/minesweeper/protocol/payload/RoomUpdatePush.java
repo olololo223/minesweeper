@@ -34,6 +34,7 @@ public class RoomUpdatePush {
         public String username;
         public boolean alive;
         public boolean owner;
+        public boolean connected = true;
         public int flagsPlaced;
 
         public PlayerState() {}
@@ -53,6 +54,11 @@ public class RoomUpdatePush {
     public int rows;
     public int cols;
     public int totalMines;
+
+    /** Номер игрового тика (10 Гц). */
+    public long tick;
+    /** Время сервера в миллисекундах Unix epoch. */
+    public long serverTime;
 
     /** Только те клетки, которые изменились с прошлого push'а. */
     public List<CellState> changedCells;

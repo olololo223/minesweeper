@@ -10,6 +10,8 @@ import com.example.minesweeper.model.User;
 import com.example.minesweeper.protocol.GameMessage;
 import com.example.minesweeper.protocol.MessageType;
 import com.example.minesweeper.protocol.payload.*;
+import com.example.minesweeper.security.JwtService;
+import com.example.minesweeper.security.TokenClaims;
 import com.example.minesweeper.server.room.GameRoom;
 import com.example.minesweeper.server.room.RoomManager;
 import io.netty.channel.Channel;
@@ -34,6 +36,11 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GameMessage> 
     private final PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
     private final MpScoreDao mpScoreDao = new MpScoreDao();
 
+    private static final JwtService JWT = AuthConfig.jwt();
+    /** Старый вход по паролю отключён по умолчанию: токен выдаёт web-сервер. */
+    private static final boolean ALLOW_LEGACY_PASSWORD =
+            Boolean.getBoolean("auth.legacyPassword");
+
     @Override
     public void channelActive(ChannelHandlerContext ctx) {
         log.info("Client has connected: {}", ctx.channel().remoteAddress());
@@ -45,13 +52,24 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GameMessage> 
         if (userId != null) {
             UserChannelRegistry.unregister(userId, ctx.channel());
 
-            // Игрок мог сидеть в комнате — иначе он останется там навсегда
+            // Не удаляем игрока сразу: даём ему grace-период на переподключение.
             GameRoom room = RoomManager.findByUser(userId);
             if (room != null) {
                 long uid = userId;
                 inRoom(room, () -> {
-                    log.info("User {} disconnected, removing from room {}", uid, room.id);
-                    removeFromRoom(room, uid);
+                    GameRoom.Player player = room.player(uid);
+                    if (player == null || player.channel != ctx.channel()) return;
+
+                    player.connected = false;
+                    player.channel = null;
+                    player.disconnectedAt = System.currentTimeMillis();
+                    log.info("User {} disconnected from room {}, waiting {}s for reconnect",
+                            uid, room.id, RoomManager.RECONNECT_GRACE_MS / 1000);
+
+                    RoomManager.broadcast(room, new GameMessage(
+                            MessageType.ROOM_UPDATE_PUSH,
+                            RoomManager.buildSnapshot(room)));
+                    RoomManager.scheduleDisconnectCleanup(room, uid);
                 });
             }
             log.info("User {} disconnected (channel {})", userId, ctx.channel().id());
@@ -126,6 +144,11 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GameMessage> 
     }
     private void handleRegister(ChannelHandlerContext ctx,
                                 RegisterRequest req) throws Exception {
+        if (!ALLOW_LEGACY_PASSWORD) {
+            sendRegisterError(ctx,
+                    "Регистрация доступна через web-сервер (POST /auth/register)");
+            return;
+        }
         if (req.username == null || req.username.isBlank()
                 || req.username.length() > 50) {
             sendRegisterError(ctx, "Некорректное имя");
@@ -153,6 +176,25 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GameMessage> 
                 new RegisterResponse(false, msg)));
     }
     private void handleLogin(ChannelHandlerContext ctx, LoginRequest req) throws Exception {
+        if (req == null) {
+            ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE,
+                    new LoginResponse(false, "Пустой запрос входа", 0)));
+            return;
+        }
+
+        // Основной путь: JWT от web-сервера.
+        if (req.token != null && !req.token.isBlank()) {
+            handleTokenLogin(ctx, req.token);
+            return;
+        }
+
+        if (!ALLOW_LEGACY_PASSWORD) {
+            ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE,
+                    new LoginResponse(false,
+                            "Вход доступен через web-сервер (POST /auth/login)", 0)));
+            return;
+        }
+
         if (req.username == null || req.username.isBlank()
                 || req.password == null) {
             ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE,
@@ -189,6 +231,82 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GameMessage> 
 
         ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE,
                 new LoginResponse(true, "Добро пожаловать, " + u.username, u.id)));
+    }
+
+    /**
+     * Вход по JWT, выданному web-сервером. Если у игрока осталась комната
+     * после разрыва, канал заменяется и клиент сразу получает snapshot.
+     */
+    private void handleTokenLogin(ChannelHandlerContext ctx, String token) {
+        TokenClaims claims;
+        try {
+            claims = JWT.parse(token);
+        } catch (RuntimeException e) {
+            log.info("Rejected token from {}: {}",
+                    ctx.channel().remoteAddress(), e.getMessage());
+            ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE,
+                    new LoginResponse(false, "Недействительный или истёкший токен", 0)));
+            return;
+        }
+
+        User user;
+        try {
+            user = userDao.findById(claims.userId());
+        } catch (Exception e) {
+            log.error("Token auth DB error for user {}", claims.userId(), e);
+            ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE,
+                    new LoginResponse(false, "Ошибка авторизации, попробуйте позже", 0)));
+            return;
+        }
+
+        if (user == null || !user.username.equals(claims.username())) {
+            ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE,
+                    new LoginResponse(false, "Пользователь не найден", 0)));
+            return;
+        }
+
+        ctx.channel().attr(SessionKeys.USER_ID).set(user.id);
+        ctx.channel().attr(SessionKeys.USERNAME).set(user.username);
+
+        // Вытесняем старое соединение, если оно ещё живо.
+        UserChannelRegistry.register(user.id, ctx.channel());
+
+        long userId = user.id;
+        String username = user.username;
+        LoginResponse response = new LoginResponse(
+                true, "Добро пожаловать, " + username, userId);
+
+        GameRoom room = RoomManager.findByUser(userId);
+        if (room == null) {
+            ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE, response));
+            log.info("User {} logged in with token (channel {})",
+                    username, ctx.channel().id());
+            return;
+        }
+
+        response.roomId = room.id;
+        inRoom(room, () -> {
+            GameRoom.Player player = room.player(userId);
+            if (player == null) {
+                response.roomId = -1;
+                ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE, response));
+                return;
+            }
+            player.channel = ctx.channel();
+            player.connected = true;
+            player.disconnectedAt = 0;
+
+            log.info("User {} reconnected to room {} ({})",
+                    username, room.id, room.state);
+
+            ctx.writeAndFlush(new GameMessage(MessageType.LOGIN_RESPONSE, response));
+            ctx.writeAndFlush(new GameMessage(MessageType.ROOM_UPDATE_PUSH,
+                    RoomManager.buildSnapshot(room)));
+
+            // Остальные видят, что игрок снова онлайн.
+            RoomManager.broadcast(room, new GameMessage(MessageType.ROOM_UPDATE_PUSH,
+                    RoomManager.buildSnapshot(room)));
+        });
     }
 
     private void handleSubmit(ChannelHandlerContext ctx,
@@ -741,10 +859,13 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GameMessage> 
             List<int[]> changed = room.dig(uid, req.row, req.col);
             if (changed.isEmpty()) return;
 
+            // Обычные изменения заберёт ближайший игровой тик (10 Гц).
+            room.markDirty(changed);
+
             if (room.allSafeRevealed()) {
                 room.state = GameRoom.State.FINISHED;
                 RoomManager.broadcast(room, new GameMessage(MessageType.ROOM_UPDATE_PUSH,
-                        RoomManager.buildDelta(room, changed)));
+                        RoomManager.buildDelta(room, room.collectDirty())));
                 saveMpStats(room, true);
                 RoomManager.broadcast(room, new GameMessage(MessageType.ROOM_FINISHED_PUSH,
                         new RoomFinishedPush(room.id, true, "Все клетки открыты!")));
@@ -754,15 +875,12 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GameMessage> 
             if (room.alivePlayers() == 0) {
                 room.state = GameRoom.State.FINISHED;
                 RoomManager.broadcast(room, new GameMessage(MessageType.ROOM_UPDATE_PUSH,
-                        RoomManager.buildDelta(room, changed)));
+                        RoomManager.buildDelta(room, room.collectDirty())));
                 saveMpStats(room, true);
                 RoomManager.broadcast(room, new GameMessage(MessageType.ROOM_FINISHED_PUSH,
                         new RoomFinishedPush(room.id, false, "Все игроки подорвались")));
                 log.info("Room {} finished: LOSS", room.id);
-                return;
             }
-            RoomManager.broadcast(room, new GameMessage(MessageType.ROOM_UPDATE_PUSH,
-                    RoomManager.buildDelta(room, changed)));
         });
     }
 
@@ -775,8 +893,8 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GameMessage> 
         inRoom(room, () -> {
             List<int[]> changed = room.toggleFlag(uid, req.row, req.col);
             if (changed.isEmpty()) return;
-            RoomManager.broadcast(room, new GameMessage(MessageType.ROOM_UPDATE_PUSH,
-                    RoomManager.buildDelta(room, changed)));
+            // Флаги тоже уходят пачкой на ближайшем тике.
+            room.markDirty(changed);
         });
     }
 

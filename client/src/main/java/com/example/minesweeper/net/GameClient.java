@@ -52,9 +52,42 @@ public class GameClient {
     /** Наш userId — узнаём из успешного LoginResponse. */
     private volatile long myUserId = -1;
 
+    // ============ АВТОРИЗАЦИЯ И ПЕРЕПОДКЛЮЧЕНИЕ ============
+
+    /** JWT от web-сервера; хранится, чтобы переподключиться без пароля. */
+    private volatile String authToken;
+
+    /** Штатное закрытие: переподключаться не нужно. */
+    private volatile boolean closedForGood;
+
+    private volatile boolean reconnecting;
+    private volatile int reconnectAttempt;
+
+    private static final int MAX_RECONNECT_ATTEMPTS = 15;
+    private static final long RECONNECT_DELAY_MS = 2_000;
+
+    private final ScheduledExecutorService reconnectExecutor =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "client-reconnect");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /** Необязательный REST-клиент web-сервера. */
+    private volatile WebApiClient webApi;
+
     public interface MessageListener {
         void onMessage(GameMessage msg);
         void onDisconnected();
+
+        /** Начинается очередная попытка переподключения. */
+        default void onReconnecting(int attempt, int maxAttempts) {}
+
+        /** Переподключение удалось; сервер прислал LoginResponse. */
+        default void onReconnected(LoginResponse response) {}
+
+        /** Все попытки исчерпаны. */
+        default void onReconnectFailed() {}
     }
 
     public GameClient(String host, int port,  boolean useTls, String certPath) {
@@ -88,6 +121,19 @@ public class GameClient {
         return myUserId;
     }
 
+    /** JWT текущей сессии или null. */
+    public String getAuthToken() {
+        return authToken;
+    }
+
+    public void setWebApi(WebApiClient webApi) {
+        this.webApi = webApi;
+    }
+
+    public WebApiClient getWebApi() {
+        return webApi;
+    }
+
     // ============ ПОДКЛЮЧЕНИЕ ============
 
     public CompletableFuture<Void> connect() {
@@ -98,9 +144,15 @@ public class GameClient {
             return result;
         }
 
-        group = new NioEventLoopGroup();
+        // Предыдущая группа могла остаться после обрыва — гасим её.
+        if (group != null) {
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+        }
+
+        final EventLoopGroup newGroup = new NioEventLoopGroup();
+        group = newGroup;
         Bootstrap b = new Bootstrap();
-        b.group(group)
+        b.group(newGroup)
                 .channel(NioSocketChannel.class)
                 .handler(new ChannelInitializer<SocketChannel>() {
                     @Override
@@ -141,10 +193,47 @@ public class GameClient {
         return f;
     }
 
+    /**
+     * Вход по JWT, выданному web-сервером. Токен запоминается,
+     * чтобы потом автоматически переподключиться после обрыва.
+     */
+    public CompletableFuture<LoginResponse> loginWithToken(String token) {
+        this.authToken = token;
+        CompletableFuture<LoginResponse> f = new CompletableFuture<>();
+        registerPending(MessageType.LOGIN_RESPONSE, f);
+        send(MessageType.LOGIN_REQUEST, new LoginRequest(token));
+        f.thenAccept(resp -> {
+            if (resp != null && resp.success) myUserId = resp.userId;
+        });
+        return f;
+    }
+
+    /**
+     * Отправка результата одиночной игры. Если есть REST-клиент и токен,
+     * идём в web-сервер (POST /matches/result); иначе — старый путь через Netty.
+     */
     public CompletableFuture<Boolean> submitScore(String difficulty,
                                                   String mode,
                                                   int durationSeconds,
                                                   boolean win) {
+        WebApiClient api = webApi;
+        String token = authToken;
+        if (api != null && token != null && !token.isBlank()) {
+            CompletableFuture<Boolean> f = new CompletableFuture<>();
+            CompletableFuture.supplyAsync(() -> {
+                try {
+                    api.submitMatchResult(token, difficulty, mode, durationSeconds, win);
+                    return true;
+                } catch (Exception e) {
+                    throw new CompletionException(e);
+                }
+            }, reconnectExecutor).whenComplete((ok, err) -> {
+                if (err != null) f.completeExceptionally(err);
+                else f.complete(ok);
+            });
+            return f;
+        }
+
         CompletableFuture<Boolean> f = new CompletableFuture<>();
         CompletableFuture<SubmitScoreResponse> inner = new CompletableFuture<>();
         registerPending(MessageType.SUBMIT_SCORE_RESPONSE, inner);
@@ -174,11 +263,113 @@ public class GameClient {
     // ============ ЗАКРЫТИЕ ============
 
     public void close() {
+        closedForGood = true;
+        reconnecting = false;
         if (channel != null) {
             channel.close();
         }
         if (group != null) {
             group.shutdownGracefully();
+        }
+        reconnectExecutor.shutdownNow();
+    }
+
+    // ============ ПЕРЕПОДКЛЮЧЕНИЕ ============
+
+    private void scheduleReconnect() {
+        if (closedForGood || authToken == null || reconnecting) return;
+        reconnecting = true;
+        reconnectAttempt = 0;
+        reconnectExecutor.schedule(this::attemptReconnect, 500, TimeUnit.MILLISECONDS);
+    }
+
+    private void attemptReconnect() {
+        if (closedForGood || authToken == null) {
+            reconnecting = false;
+            return;
+        }
+        if (reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+            reconnecting = false;
+            log.warn("Reconnect attempts exhausted");
+            notifyReconnectFailed();
+            return;
+        }
+
+        reconnectAttempt++;
+        int attempt = reconnectAttempt;
+        log.info("Reconnect attempt {}/{}", attempt, MAX_RECONNECT_ATTEMPTS);
+        notifyReconnecting(attempt, MAX_RECONNECT_ATTEMPTS);
+
+        final String token = authToken;
+        connect()
+                .thenCompose(v -> loginWithToken(token))
+                .whenComplete((resp, err) -> {
+                    if (err == null && resp != null && resp.success) {
+                        myUserId = resp.userId;
+                        reconnecting = false;
+                        reconnectAttempt = 0;
+                        log.info("Reconnected as user {} (room {})",
+                                resp.userId, resp.roomId);
+                        notifyReconnected(resp);
+                        return;
+                    }
+
+                    // Истёкший токен повторять бессмысленно.
+                    boolean fatal = resp != null && !resp.success
+                            && resp.message != null
+                            && (resp.message.contains("токен")
+                            || resp.message.contains("Пользователь не найден"));
+
+                    closeChannelQuietly();
+
+                    if (fatal || closedForGood) {
+                        reconnecting = false;
+                        log.warn("Reconnect stopped: {}",
+                                resp != null ? resp.message : err);
+                        notifyReconnectFailed();
+                        return;
+                    }
+
+                    reconnectExecutor.schedule(this::attemptReconnect,
+                            RECONNECT_DELAY_MS, TimeUnit.MILLISECONDS);
+                });
+    }
+
+    private void closeChannelQuietly() {
+        Channel ch = channel;
+        channel = null;
+        if (ch != null) {
+            ch.close();
+        }
+    }
+
+    private void notifyReconnecting(int attempt, int maxAttempts) {
+        for (MessageListener l : listeners) {
+            try {
+                l.onReconnecting(attempt, maxAttempts);
+            } catch (Exception e) {
+                log.error("Listener onReconnecting failed", e);
+            }
+        }
+    }
+
+    private void notifyReconnected(LoginResponse response) {
+        for (MessageListener l : listeners) {
+            try {
+                l.onReconnected(response);
+            } catch (Exception e) {
+                log.error("Listener onReconnected failed", e);
+            }
+        }
+    }
+
+    private void notifyReconnectFailed() {
+        for (MessageListener l : listeners) {
+            try {
+                l.onReconnectFailed();
+            } catch (Exception e) {
+                log.error("Listener onReconnectFailed failed", e);
+            }
         }
     }
 
@@ -219,13 +410,20 @@ public class GameClient {
     private class ClientHandler extends SimpleChannelInboundHandler<GameMessage> {
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, GameMessage msg) {
-            // 1) Запоминаем свой id, он нужен UI (например, «я ли владелец комнаты»)
-            if (msg.getPayload() instanceof LoginResponse lr && lr.success) {
-                myUserId = lr.userId;
+            // Если пришёл ERROR — это ответ на последний запрос
+            if (msg.getType() == MessageType.ERROR) {
+                LoginResponse err = (LoginResponse) msg.getPayload();
+                // Завершаем ВСЕ ожидающие futures с этим исключением
+                for (Map.Entry<MessageType, CompletableFuture<?>> e : pending.entrySet()) {
+                    CompletableFuture<?> f = e.getValue();
+                    f.completeExceptionally(new RuntimeException(
+                            err != null && err.message != null ? err.message : "Server error"));
+                }
+                pending.clear();
+                return;
             }
-            // 2) Завершаем ожидающий future
+
             completePending(msg.getType(), msg.getPayload());
-            // 3) Уведомляем слушателей (для UI)
             for (MessageListener l : listeners) {
                 try {
                     l.onMessage(msg);
@@ -246,12 +444,22 @@ public class GameClient {
                 f.completeExceptionally(
                         new RuntimeException("Соединение с сервером разорвано"));
             }
-            for (MessageListener l : listeners) {
-                try {
-                    l.onDisconnected();
-                } catch (Exception e) {
-                    log.error("Listener onDisconnected failed", e);
+
+            if (ctx.channel() == channel) {
+                channel = null;
+            }
+
+            // Слушателей оповещаем только о первом обрыве,
+            // повторные попытки переподключения — это уже фон.
+            if (!reconnecting) {
+                for (MessageListener l : listeners) {
+                    try {
+                        l.onDisconnected();
+                    } catch (Exception e) {
+                        log.error("Listener onDisconnected failed", e);
+                    }
                 }
+                scheduleReconnect();
             }
         }
 

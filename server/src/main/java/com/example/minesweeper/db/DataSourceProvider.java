@@ -11,6 +11,8 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.util.Properties;
 
 public final class DataSourceProvider {
@@ -60,6 +62,12 @@ public final class DataSourceProvider {
         cfg.setPoolName("minesweeper-pool");
 
         ds = new HikariDataSource(cfg);
+        try {
+            applySchemaIfNeeded();
+        } catch (Exception e) {
+            log.error("Failed to apply schema", e);
+            throw new RuntimeException(e);
+        }
         return ds;
     }
 
@@ -67,6 +75,22 @@ public final class DataSourceProvider {
         if (ds != null) {
             ds.close();
             ds = null;
+        }
+    }
+
+    private static void applySchemaIfNeeded() throws Exception {
+        java.nio.file.Path schemaPath = java.nio.file.Paths.get("db/schema-h2.sql");
+        if (!java.nio.file.Files.exists(schemaPath)) {
+            log.warn("Schema file not found: {}", schemaPath.toAbsolutePath());
+            return;
+        }
+        String sql = java.nio.file.Files.readString(schemaPath);
+
+        try (Connection c = ds.getConnection();
+             Statement st = c.createStatement()) {
+            // H2 умеет выполнять несколько statement'ов, разделённых ;
+            st.execute(sql);
+            log.info("Schema applied from {}", schemaPath);
         }
     }
 }

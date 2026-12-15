@@ -1,6 +1,8 @@
 package com.example.minesweeper.server.room;
 
 import com.example.minesweeper.protocol.GameMessage;
+import com.example.minesweeper.protocol.MessageType;
+import com.example.minesweeper.protocol.payload.RoomFinishedPush;
 import com.example.minesweeper.protocol.payload.RoomUpdatePush;
 import io.netty.channel.Channel;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
@@ -11,6 +13,9 @@ import org.slf4j.LoggerFactory;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Реестр комнат. Каждая комната привязана к своему executor'у —
@@ -25,6 +30,29 @@ public final class RoomManager {
 
     private static final ConcurrentHashMap<Long, GameRoom> ROOMS =
             new ConcurrentHashMap<>();
+
+    /** Частота игровых тиков: 10 Гц = 100 мс. */
+    public static final long TICK_INTERVAL_MS = 100;
+    /** Сколько ждём переподключения, прежде чем убрать игрока из комнаты. */
+    public static final long RECONNECT_GRACE_MS =
+            TimeUnit.SECONDS.toMillis(
+                    Long.getLong("reconnect.graceSeconds", 30L));
+
+    private static final ScheduledExecutorService TICKER =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "game-ticker");
+                t.setDaemon(true);
+                return t;
+            });
+
+    private static final ScheduledExecutorService RECONNECT_CLEANUP =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "reconnect-cleanup");
+                t.setDaemon(true);
+                return t;
+            });
+
+    private static volatile boolean tickerStarted = false;
 
     /**
      * Общий пул потоков для комнат.
@@ -97,11 +125,87 @@ public final class RoomManager {
     }
 
     /**
+     * Запустить игровой цикл. Каждые 100 мс каждая комната получает задачу
+     * в своём executor'е: забрать накопленные изменения и разослать состояние.
+     */
+    public static synchronized void startTicker() {
+        if (tickerStarted) return;
+        tickerStarted = true;
+        TICKER.scheduleAtFixedRate(RoomManager::tickAll,
+                TICK_INTERVAL_MS, TICK_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        log.info("Game ticker started: {} ms interval", TICK_INTERVAL_MS);
+    }
+
+    private static void tickAll() {
+        for (GameRoom room : ROOMS.values()) {
+            try {
+                room.executor.submit(() -> tickRoom(room));
+            } catch (RuntimeException e) {
+                log.debug("Room {} executor is shutting down", room.id);
+            }
+        }
+    }
+
+    private static void tickRoom(GameRoom room) {
+        if (room.state != GameRoom.State.PLAYING) {
+            // В лобби dirty быть не должно, но на всякий случай не копим мусор.
+            room.collectDirty();
+            return;
+        }
+
+        List<int[]> changed = room.collectDirty();
+        RoomUpdatePush push = buildDelta(room, changed);
+        push.tick = room.nextTick();
+        push.serverTime = System.currentTimeMillis();
+        broadcast(room, new GameMessage(MessageType.ROOM_UPDATE_PUSH, push));
+    }
+
+    /**
+     * Убрать игрока из комнаты. Вызывается только из executor'а комнаты.
+     */
+    public static void removePlayer(GameRoom room, long userId, String reason) {
+        room.removePlayer(userId);
+        if (room.isEmpty()) {
+            remove(room.id);
+            return;
+        }
+        if (userId == room.ownerUserId) {
+            broadcast(room, new GameMessage(MessageType.ROOM_FINISHED_PUSH,
+                    new RoomFinishedPush(room.id, false, reason)));
+            remove(room.id);
+            return;
+        }
+        broadcast(room, new GameMessage(MessageType.ROOM_UPDATE_PUSH,
+                buildSnapshot(room)));
+    }
+
+    /** Запланировать удаление игрока, если он не переподключится за grace-период. */
+    public static void scheduleDisconnectCleanup(GameRoom room, long userId) {
+        RECONNECT_CLEANUP.schedule(() -> {
+            try {
+                room.executor.submit(() -> {
+                    GameRoom.Player player = room.player(userId);
+                    if (player != null && !player.connected) {
+                        log.info("User {} did not reconnect to room {}, removing",
+                                userId, room.id);
+                        removePlayer(room, userId,
+                                "Игрок не переподключился");
+                    }
+                });
+            } catch (RuntimeException e) {
+                log.debug("Room {} executor is shutting down", room.id);
+            }
+        }, RECONNECT_GRACE_MS, TimeUnit.MILLISECONDS);
+    }
+
+    /**
      * Остановить пул комнат. Вызывается на завершении приложения,
      * чтобы комнаты не оборвались на середине задачи. Потоки — демоны,
      * так что JVM завершится даже если этот метод не позвать.
      */
     public static void shutdown() {
+        TICKER.shutdownNow();
+        RECONNECT_CLEANUP.shutdownNow();
         ROOM_EXECUTORS.shutdownGracefully();
     }
 
@@ -119,8 +223,9 @@ public final class RoomManager {
      */
     public static void broadcast(GameRoom room, GameMessage msg) {
         for (GameRoom.Player p : room.players.values()) {
-            if (p.channel.isActive()) {
-                p.channel.writeAndFlush(msg);
+            Channel channel = p.channel;
+            if (p.connected && channel != null && channel.isActive()) {
+                channel.writeAndFlush(msg);
             }
         }
     }
@@ -146,6 +251,8 @@ public final class RoomManager {
         push.rows = room.rows;
         push.cols = room.cols;
         push.totalMines = room.totalMines;
+        push.tick = room.currentTick();
+        push.serverTime = System.currentTimeMillis();
 
         push.changedCells = new ArrayList<>(coords.size());
         for (int[] rc : coords) {
@@ -162,8 +269,10 @@ public final class RoomManager {
     private static List<RoomUpdatePush.PlayerState> buildPlayers(GameRoom room) {
         List<RoomUpdatePush.PlayerState> out = new ArrayList<>();
         for (GameRoom.Player p : room.players.values()) {
-            out.add(new RoomUpdatePush.PlayerState(
-                    p.userId, p.username, p.alive, p.owner, p.flagsPlaced));
+            RoomUpdatePush.PlayerState state = new RoomUpdatePush.PlayerState(
+                    p.userId, p.username, p.alive, p.owner, p.flagsPlaced);
+            state.connected = p.connected;
+            out.add(state);
         }
         return out;
     }

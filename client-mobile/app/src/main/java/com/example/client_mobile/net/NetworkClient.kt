@@ -3,6 +3,8 @@ package com.example.client_mobile.net
 import android.util.Log
 import com.example.client_mobile.protocol.GameMessage
 import com.example.client_mobile.protocol.MessageType
+import com.example.client_mobile.protocol.payload.LoginRequest
+import com.example.client_mobile.protocol.payload.LoginResponse
 import com.fasterxml.jackson.databind.ObjectMapper
 import kotlinx.coroutines.*
 import java.io.DataInputStream
@@ -23,6 +25,8 @@ class NetworkClient(
     private var input: DataInputStream? = null
     private var output: DataOutputStream? = null
 
+    @Volatile private var closed = false
+
     private val mapper = ObjectMapper()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -31,6 +35,21 @@ class NetworkClient(
 
     // Слушатели push'ей
     private val listeners = mutableListOf<(GameMessage) -> Unit>()
+
+    /** Колбэк обрыва соединения (вызывается из фонового потока). */
+    var onDisconnected: (() -> Unit)? = null
+
+    val isConnected: Boolean
+        get() = socket?.isConnected == true && socket?.isClosed == false
+
+    /** Вход по JWT, выданному web-сервером. */
+    suspend fun loginWithToken(token: String): LoginResponse =
+        request(
+            MessageType.LOGIN_REQUEST,
+            LoginRequest(token),
+            MessageType.LOGIN_RESPONSE,
+            LoginResponse::class.java
+        )
 
     /** Подключение. Бросает исключение при ошибке. */
     suspend fun connect() = withContext(Dispatchers.IO) {
@@ -83,10 +102,15 @@ class NetworkClient(
 
     /** Добавить слушателя push-сообщений. */
     fun addListener(l: (GameMessage) -> Unit) {
-        listeners.add(l)
+        synchronized(listeners) { listeners.add(l) }
+    }
+
+    fun removeListener(l: (GameMessage) -> Unit) {
+        synchronized(listeners) { listeners.remove(l) }
     }
 
     fun close() {
+        closed = true
         try { socket?.close() } catch (_: Exception) {}
         scope.cancel()
     }
@@ -113,12 +137,14 @@ class NetworkClient(
                 if (deferred != null) deferred.complete(payloadObj ?: Unit)
 
                 // Уведомляем слушателей
-                listeners.forEach { it(msg) }
+                val snapshot = synchronized(listeners) { listeners.toList() }
+                snapshot.forEach { it(msg) }
             }
         } catch (e: Exception) {
             Log.e("NetClient", "Read loop died", e)
             pending.values.forEach { it.completeExceptionally(e) }
             pending.clear()
+            if (!closed) onDisconnected?.invoke()
         }
     }
 }

@@ -135,8 +135,37 @@ public class MultiplayerFrame extends JFrame {
             @Override
             public void onDisconnected() {
                 SwingUtilities.invokeLater(() -> {
+                    statusLabel.setForeground(new Color(0xC0, 0x39, 0x2B));
+                    statusLabel.setText("Соединение потеряно, переподключаемся...");
+                    startButton.setEnabled(false);
+                    inviteButton.setEnabled(false);
+                });
+            }
+
+            @Override
+            public void onReconnecting(int attempt, int maxAttempts) {
+                SwingUtilities.invokeLater(() -> {
+                    statusLabel.setForeground(new Color(0xC0, 0x39, 0x2B));
+                    statusLabel.setText("Переподключение " + attempt + "/"
+                            + maxAttempts + "...");
+                });
+            }
+
+            @Override
+            public void onReconnected(com.example.minesweeper.protocol.payload.LoginResponse response) {
+                SwingUtilities.invokeLater(() -> {
+                    statusLabel.setForeground(Color.DARK_GRAY);
+                    statusLabel.setText("Соединение восстановлено");
+                    startButton.setEnabled(roomState.equals("WAITING"));
+                    inviteButton.setEnabled(true);
+                });
+            }
+
+            @Override
+            public void onReconnectFailed() {
+                SwingUtilities.invokeLater(() -> {
                     JOptionPane.showMessageDialog(MultiplayerFrame.this,
-                            "Соединение с сервером потеряно.",
+                            "Не удалось восстановить соединение с сервером.",
                             "Ошибка", JOptionPane.ERROR_MESSAGE);
                     dispose();
                 });

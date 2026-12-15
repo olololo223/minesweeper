@@ -28,7 +28,7 @@ public class GameServer {
             b.group(boss, worker)
                     .channel(NioServerSocketChannel.class)
                     .childHandler(new GameServerInitializer(sslContext));
-
+            System.out.println(port);
             ChannelFuture f = b.bind(port).sync();
             System.out.println("[server] Слушаю порт " + port
                     + (sslContext != null ? " (TLS)" : " (plain)"));
@@ -53,6 +53,13 @@ public class GameServer {
             log.warn("Do NOT use in production!");
             log.warn("========================================");
         }
+
+        System.out.println("[server] Warming up database...");
+        com.example.minesweeper.db.DataSourceProvider.get();
+        System.out.println("[server] Database ready");
+
+        // Рассылка состояния комнат 10 раз в секунду.
+        com.example.minesweeper.server.room.RoomManager.startTicker();
 
         SslContext ssl = null;
         String cert = System.getProperty("tls.cert");

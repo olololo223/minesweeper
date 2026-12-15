@@ -29,22 +29,36 @@ public class MpScoreDao {
         }
     }
 
-    /** Обновить суммарный рейтинг игрока. */
+    /**
+     * Обновить суммарный рейтинг игрока.
+     * Без MySQL-специфичного ON DUPLICATE KEY: UPDATE → если 0 строк, INSERT.
+     */
     public void updateLeaderboard(long userId, int score, boolean win)
             throws SQLException {
-        String sql =
-                "INSERT INTO mp_leaderboard(user_id, total_score, total_games, total_wins) " +
-                        "VALUES (?, ?, 1, ?) " +
-                        "ON DUPLICATE KEY UPDATE " +
-                        "  total_score = total_score + VALUES(total_score), " +
-                        "  total_games = total_games + 1, " +
-                        "  total_wins  = total_wins + VALUES(total_wins)";
-        try (Connection c = DataSourceProvider.get().getConnection();
-             PreparedStatement ps = c.prepareStatement(sql)) {
-            ps.setLong(1, userId);
-            ps.setInt(2, score);
-            ps.setInt(3, win ? 1 : 0);
-            ps.executeUpdate();
+        try (Connection c = DataSourceProvider.get().getConnection()) {
+            // 1. UPDATE
+            String update = "UPDATE mp_leaderboard SET " +
+                    "total_score = total_score + ?, " +
+                    "total_games = total_games + 1, " +
+                    "total_wins  = total_wins  + ?, " +
+                    "updated_at  = CURRENT_TIMESTAMP " +
+                    "WHERE user_id = ?";
+            try (PreparedStatement ps = c.prepareStatement(update)) {
+                ps.setInt(1, score);
+                ps.setInt(2, win ? 1 : 0);
+                ps.setLong(3, userId);
+                if (ps.executeUpdate() > 0) return;   // обновилось
+            }
+
+            // 2. INSERT (первая партия игрока)
+            String insert = "INSERT INTO mp_leaderboard(user_id, total_score, " +
+                    "total_games, total_wins) VALUES (?, ?, 1, ?)";
+            try (PreparedStatement ps = c.prepareStatement(insert)) {
+                ps.setLong(1, userId);
+                ps.setInt(2, score);
+                ps.setInt(3, win ? 1 : 0);
+                ps.executeUpdate();
+            }
         }
     }
 

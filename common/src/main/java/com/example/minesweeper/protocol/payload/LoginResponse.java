@@ -4,6 +4,8 @@ public class LoginResponse {
     public boolean success;
     public String message;
     public long userId;
+    /** Комната, в которой игрок был до разрыва соединения; -1 если комнаты нет. */
+    public long roomId = -1;
 
     public LoginResponse() {}
     public LoginResponse(boolean success, String message, long userId) {
@@ -16,6 +18,7 @@ public class LoginResponse {
     public String toString() {
         return "LoginResponse{success=" + success +
                 ", message='" + message + '\'' +
-                ", userId=" + userId + '}';
+                ", userId=" + userId +
+                ", roomId=" + roomId + '}';
     }
 }

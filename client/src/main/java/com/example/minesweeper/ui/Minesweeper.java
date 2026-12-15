@@ -4,6 +4,7 @@ import com.example.minesweeper.net.GameClient;
 import com.example.minesweeper.protocol.payload.FriendInvitePush;
 import com.example.minesweeper.protocol.payload.FriendPush;
 import com.example.minesweeper.protocol.payload.LeaderboardResponse;
+import com.example.minesweeper.protocol.payload.LoginResponse;
 import com.example.minesweeper.protocol.payload.MpLeaderboardResponse;
 
 import javax.swing.*;
@@ -74,6 +75,9 @@ public class Minesweeper extends JFrame {
     // ==== Опрос заявок в друзьях ====
     private Timer friendsPollTimer;                       // javax.swing.Timer, раз в 30 сек
     private int lastIncomingCount = -1;                   // чтобы не трогать UI без изменений
+
+    /** Индикатор соединения в статус-баре. */
+    private JLabel connLabel;
 
     // ==== Push и заголовок окна ====
     private String baseTitle = "Сапёр";                   // заголовок без маркера
@@ -160,7 +164,7 @@ public class Minesweeper extends JFrame {
 
         // Нижняя панель — статус соединения
         JPanel statusBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
-        JLabel connLabel = new JLabel();
+        connLabel = new JLabel();
         if (gameClient != null && gameClient.isConnected()) {
             connLabel.setText("● Онлайн");
             connLabel.setForeground(new Color(0, 140, 0));
@@ -271,12 +275,47 @@ public class Minesweeper extends JFrame {
 
                 @Override
                 public void onDisconnected() {
-                    // При штатном выходе окно уже закрывается — диалог не нужен
+                    // При штатном выходе окно уже закрывается — диалог не нужен.
+                    // Автопереподключение делает GameClient, поэтому просто
+                    // показываем статус, а не модальное окно.
                     if (closing) return;
-                    SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(
-                            Minesweeper.this,
-                            "Соединение с сервером потеряно.",
-                            "Ошибка сети", JOptionPane.WARNING_MESSAGE));
+                    SwingUtilities.invokeLater(() -> setConnectionStatus(
+                            "● Переподключение...", new Color(0xC0, 0x39, 0x2B)));
+                }
+
+                @Override
+                public void onReconnecting(int attempt, int maxAttempts) {
+                    if (closing) return;
+                    SwingUtilities.invokeLater(() -> setConnectionStatus(
+                            "● Переподключение " + attempt + "/" + maxAttempts + "...",
+                            new Color(0xC0, 0x39, 0x2B)));
+                }
+
+                @Override
+                public void onReconnected(LoginResponse response) {
+                    if (closing) return;
+                    SwingUtilities.invokeLater(() -> {
+                        setConnectionStatus("● Онлайн", new Color(0, 140, 0));
+                        refreshIncomingBadge();
+                        if (response.roomId > 0) {
+                            // Комната восстановлена сервером — открываем окно.
+                            new MultiplayerFrame(gameClient, response.roomId)
+                                    .setVisible(true);
+                        }
+                    });
+                }
+
+                @Override
+                public void onReconnectFailed() {
+                    if (closing) return;
+                    SwingUtilities.invokeLater(() -> {
+                        setConnectionStatus("● Оффлайн", Color.GRAY);
+                        JOptionPane.showMessageDialog(
+                                Minesweeper.this,
+                                "Не удалось восстановить соединение с сервером.\n" +
+                                        "Перезапустите игру и войдите заново.",
+                                "Ошибка сети", JOptionPane.WARNING_MESSAGE);
+                    });
                 }
             });
 
@@ -292,9 +331,15 @@ public class Minesweeper extends JFrame {
         setResizable(false);
     }
 
+    /** Обновить индикатор соединения в статус-баре. Вызывать из EDT. */
+    private void setConnectionStatus(String text, Color color) {
+        if (connLabel == null) return;
+        connLabel.setText(text);
+        connLabel.setForeground(color);
+    }
+
     /** Push о новой входящей заявке. Приходит из Netty, не из EDT. */
-    private void handleFriendPush(FriendPush push) {
-        if (push == null) return;
+    private void handleFriendPush(FriendPush push) {        if (push == null) return;
         SwingUtilities.invokeLater(() -> {
             logPush(push);
             updateFriendsBadge(push.incomingCount);
