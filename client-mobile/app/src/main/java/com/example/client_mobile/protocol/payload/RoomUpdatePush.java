@@ -1,4 +1,4 @@
-﻿package com.example.client_mobile.protocol.payload;
+package com.example.client_mobile.protocol.payload;
 
 import java.util.List;
 

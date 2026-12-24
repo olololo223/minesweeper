@@ -1009,6 +1009,10 @@ public class Minesweeper extends JFrame {
             dialog.setVisible(true);
 
             GameClient client = dialog.getClient();
+            if (client == null && !dialog.isOfflineChosen()) {
+                // Окно входа закрыли, не выбрав ни вход, ни офлайн-режим.
+                return;
+            }
             new Minesweeper(client).setVisible(true);
         });
     }

@@ -6,6 +6,8 @@ import com.example.minesweeper.protocol.payload.LoginResponse;
 
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Properties;
@@ -42,9 +44,21 @@ public class LoginDialog extends JDialog {
     private final JLabel statusLabel = new JLabel(" ");
 
     private GameClient client;
+    /** Пользователь явно выбрал «Играть без сети». */
+    private boolean offlineChosen;
 
     public LoginDialog(Frame owner) {
         super(owner, "Вход в игру", true);
+
+        // Закрытие окна входа — это выход из приложения, а не офлайн-игра.
+        // Офлайн-режим включается только кнопкой «Играть без сети».
+        setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                System.exit(0);
+            }
+        });
 
         Properties p = loadClientProps();
         webUrlField = new JTextField(
@@ -68,6 +82,7 @@ public class LoginDialog extends JDialog {
         loginButton.addActionListener(e -> doLogin());
         registerButton.addActionListener(e -> doRegister());
         offlineButton.addActionListener(e -> {
+            offlineChosen = true;
             client = null;
             dispose();
         });
@@ -155,6 +170,11 @@ public class LoginDialog extends JDialog {
 
     public GameClient getClient() {
         return client;
+    }
+
+    /** true, если игрок нажал «Играть без сети». */
+    public boolean isOfflineChosen() {
+        return offlineChosen;
     }
 
     // ============ ВХОД ============

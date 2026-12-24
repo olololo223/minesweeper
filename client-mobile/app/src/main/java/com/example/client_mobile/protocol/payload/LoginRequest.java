@@ -1,4 +1,4 @@
-﻿package com.example.client_mobile.protocol.payload;
+package com.example.client_mobile.protocol.payload;
 
 public class LoginRequest {
     /** JWT, выданный web-сервером. */

@@ -6,5 +6,7 @@
         <domain includeSubdomains="true">10.0.2.2</domain>
         <domain includeSubdomains="true">127.0.0.1</domain>
         <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="true">10.194.247.4</domain>
+        <domain includeSubdomains="true">10.194.247.133</domain>
     </domain-config>
 </network-security-config>
